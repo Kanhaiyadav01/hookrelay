@@ -24,8 +24,8 @@ More technologies will be introduced as the project evolves.
 - [x] Project initialization
 - [x] Basic HTTP server
 - [x] Health check endpoint
-- [ ] Event ingestion
-- [ ] Database persistence
+- [x] Event ingestion
+- [x] Database persistence
 - [ ] Authentication
 - [ ] Background workers
 - [ ] Automatic retries
