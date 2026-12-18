@@ -26,7 +26,7 @@ More technologies will be introduced as the project evolves.
 - [x] Health check endpoint
 - [x] Event ingestion
 - [x] Database persistence
-- [ ] Authentication
+- [x] Authentication
 - [ ] Background workers
 - [ ] Automatic retries
 - [ ] Monitoring and deployment

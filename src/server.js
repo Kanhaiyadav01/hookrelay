@@ -1,10 +1,11 @@
 require("dotenv").config();
+const authenticate = require("./middleware/authenticate.js");
 const express = require("express");
 const pool = require("./db");
 
 const app = express();
 
-// Middleware
+
 
 app.use(express.json());
 
@@ -16,9 +17,10 @@ app.get("/health", (req, res) => {
     });
 });
 
-app.post("/events", async (req, res) => {
+app.post("/events", authenticate, async (req, res) => {
     const { type, payload } = req.body ?? {};
     const key = req.get("Idempotency-Key");
+    const tenantId = req.tenantId;
 
     if (
         typeof type !== "string" ||
@@ -41,11 +43,12 @@ app.post("/events", async (req, res) => {
     try {
         const result = await pool.query(
             `INSERT INTO events
-                (idempotency_key, type, payload)
-             VALUES ($1, $2, $3::jsonb)
-             ON CONFLICT (idempotency_key) DO NOTHING
+                (tenant_id, idempotency_key, type, payload)
+             VALUES ($1, $2, $3, $4::jsonb)
+             ON CONFLICT (tenant_id, idempotency_key)
+             DO NOTHING
              RETURNING *`,
-            [key, type, JSON.stringify(payload)]
+            [tenantId, key, type, JSON.stringify(payload)]
         );
 
         if (result.rowCount === 1) {
@@ -54,10 +57,12 @@ app.post("/events", async (req, res) => {
 
         const existing = await pool.query(
             `SELECT *,
-                (type = $2 AND payload = $3::jsonb) AS same_request
+                (type = $3 AND payload = $4::jsonb)
+                AS same_request
              FROM events
-             WHERE idempotency_key = $1`,
-            [key, type, JSON.stringify(payload)]
+             WHERE tenant_id = $1
+             AND idempotency_key = $2`,
+            [tenantId, key, type, JSON.stringify(payload)]
         );
 
         const event = existing.rows[0];
@@ -83,18 +88,21 @@ app.post("/events", async (req, res) => {
 
 // db
 
-app.get("/events", async (req, res) => {
+app.get("/events", authenticate, async (req, res) => {
     try {
         const result = await pool.query(
-            "SELECT * FROM events ORDER BY created_at DESC"
+            `SELECT * FROM events
+             WHERE tenant_id = $1
+             ORDER BY created_at DESC`,
+            [req.tenantId]
         );
 
-        res.status(200).json(result.rows);
+        return res.status(200).json(result.rows);
 
     } catch (error) {
         console.error(error.message);
 
-        res.status(500).json({
+        return res.status(500).json({
             error: "Unable to retrieve events"
         });
     }
