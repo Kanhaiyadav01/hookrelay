@@ -40,53 +40,86 @@ app.post("/events", authenticate, async (req, res) => {
         });
     }
 
-    try {
-        const result = await pool.query(
-            `INSERT INTO events
-                (tenant_id, idempotency_key, type, payload)
-             VALUES ($1, $2, $3, $4::jsonb)
-             ON CONFLICT (tenant_id, idempotency_key)
-             DO NOTHING
-             RETURNING *`,
-            [tenantId, key, type, JSON.stringify(payload)]
+    let client;
+
+try {
+    client = await pool.connect();
+
+    await client.query("BEGIN");
+
+    const result = await client.query(
+        `INSERT INTO events
+            (tenant_id, idempotency_key, type, payload)
+         VALUES ($1, $2, $3, $4::jsonb)
+         ON CONFLICT (tenant_id, idempotency_key)
+         DO NOTHING
+         RETURNING *`,
+        [tenantId, key, type, JSON.stringify(payload)]
+    );
+
+    if (result.rowCount === 1) {
+        const event = result.rows[0];
+
+        await client.query(
+            `INSERT INTO deliveries
+                (tenant_id, event_id, destination_id)
+             SELECT tenant_id, $1, id
+             FROM destinations
+             WHERE tenant_id = $2
+             AND event_type = $3
+             AND is_active = TRUE`,
+            [event.id, tenantId, type]
         );
 
-        if (result.rowCount === 1) {
-            return res.status(201).json(result.rows[0]);
-        }
+        await client.query("COMMIT");
 
-        const existing = await pool.query(
-            `SELECT *,
-                (type = $3 AND payload = $4::jsonb)
-                AS same_request
-             FROM events
-             WHERE tenant_id = $1
-             AND idempotency_key = $2`,
-            [tenantId, key, type, JSON.stringify(payload)]
-        );
+        return res.status(201).json(event);
+    }
 
-        const event = existing.rows[0];
+    const existing = await client.query(
+        `SELECT *,
+            (type = $3 AND payload = $4::jsonb)
+            AS same_request
+         FROM events
+         WHERE tenant_id = $1
+         AND idempotency_key = $2`,
+        [tenantId, key, type, JSON.stringify(payload)]
+    );
 
-        if (!event || !event.same_request) {
-            return res.status(409).json({
-                error: "Idempotency key conflict"
-            });
-        }
+    await client.query("COMMIT");
 
-        delete event.same_request;
+    const event = existing.rows[0];
 
-        return res.status(200).json(event);
-
-    } catch (error) {
-        console.error(error.message);
-
-        return res.status(500).json({
-            error: "Unable to store event"
+    if (!event || !event.same_request) {
+        return res.status(409).json({
+            error: "Idempotency key conflict"
         });
     }
-});
 
-// db
+    delete event.same_request;
+
+    return res.status(200).json(event);
+
+} catch (error) {
+    if (client) {
+        try {
+            await client.query("ROLLBACK");
+        } catch {
+            client.release(true);
+            client = null;
+        }
+    }
+
+    console.error(error.message);
+
+    return res.status(500).json({
+        error: "Unable to store event"
+    });
+
+} finally {
+    if (client) client.release();
+}
+});
 
 app.get("/events", authenticate, async (req, res) => {
     try {
@@ -107,6 +140,126 @@ app.get("/events", authenticate, async (req, res) => {
         });
     }
 });
+
+
+app.post("/destinations", authenticate, async (req, res) => {
+    const { name, url, eventType } = req.body ?? {};
+
+    if (
+        typeof name !== "string" || !name.trim() ||
+        typeof url !== "string" || !url.trim() ||
+        typeof eventType !== "string" || !eventType.trim()
+    ) {
+        return res.status(400).json({
+            error: "Name, URL and event type are required"
+        });
+    }
+
+    let parsedUrl;
+
+    try {
+        parsedUrl = new URL(url);
+
+        if (
+            parsedUrl.protocol !== "https:" ||
+            parsedUrl.username ||
+            parsedUrl.password ||
+            parsedUrl.hash
+        ) {
+            throw new Error("Invalid destination URL");
+        }
+    } catch {
+        return res.status(400).json({
+            error: "A valid HTTPS URL is required"
+        });
+    }
+
+    try {
+        const result = await pool.query(
+            `INSERT INTO destinations
+                (tenant_id, name, url, event_type)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tenant_id, url, event_type)
+             DO NOTHING
+             RETURNING *`,
+            [
+                req.tenantId,
+                name.trim(),
+                parsedUrl.href,
+                eventType.trim()
+            ]
+        );
+
+        if (result.rowCount === 0) {
+            return res.status(409).json({
+                error: "Destination already registered"
+            });
+        }
+
+        return res.status(201).json(result.rows[0]);
+
+    } catch (error) {
+        console.error(error.message);
+
+        return res.status(500).json({
+            error: "Unable to register destination"
+        });
+    }
+});
+
+app.get("/destinations" , authenticate , async(req, res) => {
+    try{
+        const result = await pool.query(
+            `SELECT * FROM  destinations
+            WHERE tenant_id = $1
+            ORDER BY created_at DESC`,
+            [req.tenantId]
+        );
+
+        return res.status(200).json(result.rows);
+    } catch (error) {
+        console.error(error.message);
+
+        return res.status(500).json({
+            error: "Unable to retrieve destinations"
+        });
+    }
+});
+
+app.get("/deliveries", authenticate, async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                d.id,
+                d.event_id,
+                e.type AS event_type,
+                dest.name AS destination_name,
+                d.status,
+                d.attempts,
+                d.created_at
+             FROM deliveries d
+             JOIN events e
+                ON d.event_id = e.id
+             JOIN destinations dest
+                ON d.destination_id = dest.id
+             WHERE d.tenant_id = $1
+             ORDER BY d.created_at DESC, d.id DESC
+             LIMIT 100`,
+            [req.tenantId]
+        );
+
+        return res.status(200).json(result.rows);
+
+    } catch (error) {
+        console.error(error.message);
+
+        return res.status(500).json({
+            error: "Unable to retrieve deliveries"
+        });
+    }
+});
+
+
 
 app.listen(3000, "127.0.0.1", () => {
     console.log("HookRelay server running on port 3000");
