@@ -2,8 +2,17 @@ require("dotenv").config();
 
 const pool = require("./db");
 
-// 1. Claim one pending delivery
+const MAX_ATTEMPTS = 5;
+const BASE_DELAY = 5000;
 
+// Calculate exponential backoff with jitter
+function calculateRetryDelay(attempts) {
+    const jitter = Math.floor(Math.random() * 1000);
+
+    return BASE_DELAY * 2 ** (attempts - 1) + jitter;
+}
+
+// Claim one eligible delivery
 async function claimDelivery() {
     const result = await pool.query(`
         WITH selected_delivery AS (
@@ -17,6 +26,7 @@ async function claimDelivery() {
             JOIN destinations dest
                 ON d.destination_id = dest.id
             WHERE d.status = 'pending'
+            AND d.next_attempt_at <= NOW()
             AND e.type = 'test.delivery'
             AND dest.url = 'https://hookrelay.test/webhook'
             ORDER BY d.created_at ASC, d.id ASC
@@ -29,14 +39,18 @@ async function claimDelivery() {
             attempts = attempts + 1
         FROM selected_delivery s
         WHERE d.id = s.id
-        RETURNING d.id, s.event_id, s.type, s.payload;
+        RETURNING
+            d.id,
+            d.attempts,
+            s.event_id,
+            s.type,
+            s.payload
     `);
 
     return result.rows[0];
 }
 
-// 2. Send the actual webhook
-
+// Send webhook
 async function sendWebhook(delivery) {
     const response = await fetch(
         "http://127.0.0.1:4000/webhook",
@@ -57,59 +71,130 @@ async function sendWebhook(delivery) {
 
     await response.body?.cancel();
 
-    return response.ok;
+    return {
+        ok: response.ok,
+        status: response.status
+    };
 }
 
-// 3. Update delivery status
-
-async function updateDeliveryStatus(id, status) {
+// Update final delivery status
+async function updateDeliveryStatus(
+    id,
+    status,
+    error = null
+) {
     const result = await pool.query(
         `UPDATE deliveries
-         SET status = $1
-         WHERE id = $2
+         SET status = $1,
+             last_error = $2
+         WHERE id = $3
          AND status = 'processing'`,
-        [status, id]
+        [status, error, id]
     );
 
     return result.rowCount;
 }
 
-// 4. Connect all the functions
+// Schedule the next retry
+async function scheduleRetry(delivery, error) {
+    if (delivery.attempts >= MAX_ATTEMPTS) {
+        await updateDeliveryStatus(
+            delivery.id,
+            "failed",
+            error
+        );
 
-async function main() {
-    const delivery = await claimDelivery();
-
-    if (!delivery) {
-        console.log("No pending test deliveries");
+        console.log("Maximum attempts reached");
         return;
     }
 
-    console.log("Claimed delivery:", delivery.id);
+    const delay = calculateRetryDelay(delivery.attempts);
 
-    let status;
+    const nextAttempt = new Date(Date.now() + delay);
 
-    try {
-        const success = await sendWebhook(delivery);
-
-        status = success ? "delivered" : "failed";
-
-    } catch (error) {
-        console.error(error.message);
-        status = "failed";
-    }
-
-    const updated = await updateDeliveryStatus(
-        delivery.id,
-        status
+    const result = await pool.query(
+        `UPDATE deliveries
+         SET status = 'pending',
+             next_attempt_at = $1,
+             last_error = $2
+         WHERE id = $3
+         AND status = 'processing'`,
+        [nextAttempt, error, delivery.id]
     );
 
-    if (updated === 1) {
-        console.log("Delivery status:", status);
-    } else {
-        console.error("Delivery status update failed");
+    if (result.rowCount === 1) {
+        console.log(`Retry scheduled in ${delay} ms`);
     }
 }
 
-main()
+// Process one delivery
+async function processDelivery() {
+    const delivery = await claimDelivery();
+
+    if (!delivery) {
+        console.log("No eligible deliveries");
+        return;
+    }
+
+    console.log("Claimed:", delivery.id);
+    console.log("Attempt:", delivery.attempts);
+
+    let response;
+
+    try {
+        response = await sendWebhook(delivery);
+    } catch (error) {
+        await scheduleRetry(delivery, error.message);
+        return;
+    }
+
+    if (response.ok) {
+        await updateDeliveryStatus(
+            delivery.id,
+            "delivered"
+        );
+
+        console.log("Delivery successful");
+
+    } else if (
+        response.status === 429 ||
+        response.status >= 500
+    ) {
+        await scheduleRetry(
+            delivery,
+            `HTTP ${response.status}`
+        );
+
+    } else {
+        await updateDeliveryStatus(
+            delivery.id,
+            "failed",
+            `HTTP ${response.status}`
+        );
+
+        console.log("Permanent failure");
+    }
+}
+
+// Run continuously
+async function runWorker() {
+    while (true) {
+        try {
+            await processDelivery();
+        } catch (error) {
+            console.error(error.message);
+        }
+
+        await new Promise(resolve =>
+            setTimeout(resolve, 5000)
+        );
+    }
+}
+
+const task = process.argv.includes("--watch")
+    ? runWorker()
+    : processDelivery();
+
+task
     .catch(console.error)
     .finally(() => pool.end());

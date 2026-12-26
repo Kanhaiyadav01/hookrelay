@@ -1,0 +1,10 @@
+BEGIN;
+
+ALTER TABLE deliveries
+ADD COLUMN next_attempt_at TIMESTAMPTZ
+NOT NULL DEFAULT NOW();
+
+ALTER TABLE deliveries
+ADD COLUMN last_error TEXT;
+
+COMMIT;
