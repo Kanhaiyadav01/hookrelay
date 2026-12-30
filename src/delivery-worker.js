@@ -1,6 +1,14 @@
 require("dotenv").config();
 
 const pool = require("./db");
+const { signWebhook } = require("./webhook-signature");
+
+const SIGNING_SECRET =
+    process.env.WEBHOOK_SIGNING_SECRET;
+
+if (!SIGNING_SECRET) {
+    throw new Error("Signing secret is required");
+}
 
 const MAX_ATTEMPTS = 5;
 const BASE_DELAY = 5000;
@@ -56,26 +64,43 @@ async function claimDelivery() {
 
 // Send webhook
 async function sendWebhook(delivery) {
-  const response = await fetch("http://127.0.0.1:4000/webhook", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      eventId: delivery.event_id,
-      type: delivery.type,
-      payload: delivery.payload,
-    }),
-    signal: AbortSignal.timeout(5000),
-    redirect: "error",
-  });
+    const body = JSON.stringify({
+        eventId: delivery.event_id,
+        type: delivery.type,
+        payload: delivery.payload
+    });
 
-  await response.body?.cancel();
+    const timestamp = String(
+        Math.floor(Date.now() / 1000)
+    );
 
-  return {
-    ok: response.ok,
-    status: response.status,
-  };
+    const signature = signWebhook(
+        SIGNING_SECRET,
+        timestamp,
+        body
+    );
+
+    const response = await fetch(
+        "http://127.0.0.1:4000/webhook",
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-HookRelay-Signature": signature,
+                "X-HookRelay-Timestamp": timestamp
+            },
+            body,
+            signal: AbortSignal.timeout(5000),
+            redirect: "error"
+        }
+    );
+
+    await response.body?.cancel();
+
+    return {
+        ok: response.ok,
+        status: response.status
+    };
 }
 
 // Update final delivery status
