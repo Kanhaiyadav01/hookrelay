@@ -3,12 +3,16 @@ require("dotenv").config();
 const pool = require("./db");
 const { signWebhook } = require("./webhook-signature");
 
-const SIGNING_SECRET =
-    process.env.WEBHOOK_SIGNING_SECRET;
+const {
+    masterKey,
+    decryptSecret
+} = require("./secrets");
 
-if (!SIGNING_SECRET) {
-    throw new Error("Signing secret is required");
-}
+const {
+    postWebhook
+} = require("./outbound");
+
+masterKey();
 
 const MAX_ATTEMPTS = 5;
 const BASE_DELAY = 5000;
@@ -22,21 +26,24 @@ function calculateRetryDelay(attempts) {
 
 // Claim one eligible delivery
 async function claimDelivery() {
-  const result = await pool.query(`
+    const result = await pool.query(`
         WITH selected_delivery AS (
             SELECT
                 d.id,
                 e.id AS event_id,
                 e.type,
-                e.payload
+                e.payload,
+                dest.id AS destination_id,
+                dest.url,
+                dest.signing_secret_encrypted
             FROM deliveries d
             JOIN events e ON d.event_id = e.id
             JOIN destinations dest
                 ON d.destination_id = dest.id
             WHERE d.status = 'pending'
             AND d.next_attempt_at <= NOW()
-            AND e.type = 'test.delivery'
-            AND dest.url = 'https://hookrelay.test/webhook'
+            AND dest.is_active = TRUE
+            AND dest.signing_secret_encrypted IS NOT NULL
             ORDER BY d.created_at ASC, d.id ASC
             LIMIT 1
             FOR UPDATE OF d SKIP LOCKED
@@ -51,19 +58,27 @@ async function claimDelivery() {
         WHERE d.id = s.id
         RETURNING
             d.id,
-          d.attempts,
-          d.claim_token,
-          d.lease_expires_at,
-           s.event_id,
-          s.type,
-          s.payload
+            d.attempts,
+            d.claim_token,
+            d.lease_expires_at,
+            s.event_id,
+            s.type,
+            s.payload,
+            s.destination_id,
+            s.url,
+            s.signing_secret_encrypted
     `);
 
-  return result.rows[0];
+    return result.rows[0];
 }
 
 // Send webhook
 async function sendWebhook(delivery) {
+    const secret = decryptSecret(
+        delivery.signing_secret_encrypted,
+        delivery.destination_id
+    );
+
     const body = JSON.stringify({
         eventId: delivery.event_id,
         type: delivery.type,
@@ -75,32 +90,20 @@ async function sendWebhook(delivery) {
     );
 
     const signature = signWebhook(
-        SIGNING_SECRET,
+        secret,
         timestamp,
         body
     );
 
-    const response = await fetch(
-        "http://127.0.0.1:4000/webhook",
+    return postWebhook(
+        delivery.url,
         {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "X-HookRelay-Signature": signature,
-                "X-HookRelay-Timestamp": timestamp
-            },
-            body,
-            signal: AbortSignal.timeout(5000),
-            redirect: "error"
-        }
+            "Content-Type": "application/json",
+            "X-HookRelay-Signature": signature,
+            "X-HookRelay-Timestamp": timestamp
+        },
+        body
     );
-
-    await response.body?.cancel();
-
-    return {
-        ok: response.ok,
-        status: response.status
-    };
 }
 
 // Update final delivery status
@@ -187,9 +190,6 @@ async function recoverExpiredDeliveries() {
                 d.lease_expires_at <= NOW()
                 OR d.lease_expires_at IS NULL
             )
-            AND e.type = 'test.delivery'
-            AND dest.url = 'https://hookrelay.test/webhook'
-
             ORDER BY d.created_at ASC, d.id ASC
             LIMIT 50
             FOR UPDATE OF d SKIP LOCKED
@@ -231,10 +231,13 @@ async function processDelivery() {
     console.log("Lease expires:", delivery.lease_expires_at);
 
     // Development-only crash simulation
-    if (process.argv.includes("--crash-after-claim")) {
-        console.log("Simulating worker crash");
-        process.exit(1);
-    }
+    if (
+    process.env.ALLOW_LOCAL_TEST === "true" &&
+    process.argv.includes("--crash-after-claim")
+) {
+    console.log("Simulating worker crash");
+    process.exit(1);
+}
 
     let response;
 

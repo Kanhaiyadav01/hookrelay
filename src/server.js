@@ -5,6 +5,20 @@ const pool = require("./db");
 
 const app = express();
 
+const { randomUUID } = require("node:crypto");
+
+const {
+    masterKey,
+    newSecret,
+    encryptSecret
+} = require("./secrets");
+
+const {
+    validateDestination
+} = require("./outbound");
+
+masterKey();
+
 
 
 app.use(express.json());
@@ -121,6 +135,64 @@ try {
 }
 });
 
+app.post(
+    "/destinations/:id/signing-secret",
+    authenticate,
+    async (req, res) => {
+        const { id } = req.params;
+
+        if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) {
+            return res.status(400).json({
+                error: "Invalid destination ID"
+            });
+        }
+
+        const destinationId = id.toLowerCase();
+
+        try {
+            const secret = newSecret();
+
+            const encrypted = encryptSecret(
+                secret,
+                destinationId
+            );
+
+            const result = await pool.query(
+                `UPDATE destinations
+                 SET signing_secret_encrypted = $1
+                 WHERE id = $2
+                 AND tenant_id = $3
+                 RETURNING id`,
+                [
+                    encrypted,
+                    destinationId,
+                    req.tenantId
+                ]
+            );
+
+            if (result.rowCount === 0) {
+                return res.status(404).json({
+                    error: "Destination not found"
+                });
+            }
+
+            res.setHeader("Cache-Control", "no-store");
+
+            return res.status(200).json({
+                destinationId,
+                signingSecret: secret
+            });
+
+        } catch (error) {
+            console.error(error.message);
+
+            return res.status(500).json({
+                error: "Unable to rotate signing secret"
+            });
+        }
+    }
+);
+
 app.get("/events", authenticate, async (req, res) => {
     try {
         const result = await pool.query(
@@ -141,7 +213,6 @@ app.get("/events", authenticate, async (req, res) => {
     }
 });
 
-
 app.post("/destinations", authenticate, async (req, res) => {
     const { name, url, eventType } = req.body ?? {};
 
@@ -158,35 +229,39 @@ app.post("/destinations", authenticate, async (req, res) => {
     let parsedUrl;
 
     try {
-        parsedUrl = new URL(url);
-
-        if (
-            parsedUrl.protocol !== "https:" ||
-            parsedUrl.username ||
-            parsedUrl.password ||
-            parsedUrl.hash
-        ) {
-            throw new Error("Invalid destination URL");
-        }
+        parsedUrl = validateDestination(url);
     } catch {
         return res.status(400).json({
-            error: "A valid HTTPS URL is required"
+            error: "Destination URL is not allowed"
         });
     }
 
     try {
+        const id = randomUUID();
+
+        const signingSecret = newSecret();
+
+        const encryptedSecret = encryptSecret(
+            signingSecret,
+            id
+        );
+
         const result = await pool.query(
             `INSERT INTO destinations
-                (tenant_id, name, url, event_type)
-             VALUES ($1, $2, $3, $4)
+                (id, tenant_id, name, url, event_type,
+                 signing_secret_encrypted)
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (tenant_id, url, event_type)
              DO NOTHING
-             RETURNING *`,
+             RETURNING id, tenant_id, name, url,
+                       event_type, is_active, created_at`,
             [
+                id,
                 req.tenantId,
                 name.trim(),
                 parsedUrl.href,
-                eventType.trim()
+                eventType.trim(),
+                encryptedSecret
             ]
         );
 
@@ -196,7 +271,12 @@ app.post("/destinations", authenticate, async (req, res) => {
             });
         }
 
-        return res.status(201).json(result.rows[0]);
+        res.setHeader("Cache-Control", "no-store");
+
+        return res.status(201).json({
+            ...result.rows[0],
+            signingSecret
+        });
 
     } catch (error) {
         console.error(error.message);
@@ -210,7 +290,9 @@ app.post("/destinations", authenticate, async (req, res) => {
 app.get("/destinations" , authenticate , async(req, res) => {
     try{
         const result = await pool.query(
-            `SELECT * FROM  destinations
+            `SELECT id, tenant_id, name, url,
+            event_type, is_active, created_at
+           FROM destinations
             WHERE tenant_id = $1
             ORDER BY created_at DESC`,
             [req.tenantId]
